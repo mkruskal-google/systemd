@@ -20,6 +20,7 @@
 #include "pidref.h"
 #include "scope.h"
 #include "selinux-access.h"
+#include "selinux-util.h"
 #include "service.h"
 #include "set.h"
 #include "strv.h"
@@ -526,8 +527,10 @@ int vl_method_list_units(sd_varlink *link, sd_json_variant *parameters, sd_varli
         };
 
         Manager *manager = ASSERT_PTR(userdata);
-         _cleanup_(unit_lookup_parameters_done) UnitLookupParameters p = {
-                 .pidref = PIDREF_NULL,
+        _cleanup_(mac_selinux_access_check_context_done) MacSelinuxAccessCheckContext selinux_context = {};
+        bool selinux_context_initialized;
+        _cleanup_(unit_lookup_parameters_done) UnitLookupParameters p = {
+                .pidref = PIDREF_NULL,
         };
         Unit *unit;
         const char *k;
@@ -553,14 +556,24 @@ int vl_method_list_units(sd_varlink *link, sd_json_variant *parameters, sd_varli
         if (r < 0)
                 return r;
 
+        r = mac_selinux_access_check_varlink_context_init(link, &selinux_context);
+        selinux_context_initialized = r >= 0;
+        if (r < 0) {
+                r = log_selinux_enforcing_errno(r, "Failed to initialize SELinux context: %m");
+                if (r < 0)
+                        return r;
+        }
+
         HASHMAP_FOREACH_KEY(unit, k, manager->units) {
                 /* ignore aliases */
                 if (k != unit->id)
                         continue;
 
-                r = mac_selinux_unit_access_check_varlink(unit, link, "status");
-                if (r < 0)
-                        continue; /* silently skip units the caller is not allowed to see */
+                if (selinux_context_initialized) {
+                        r = mac_selinux_unit_access_check_varlink_full(&selinux_context, unit, "status");
+                        if (r < 0)
+                                continue; /* silently skip units the caller is not allowed to see */
+                }
 
                 r = list_unit_one(link, unit);
                 if (r < 0)
@@ -923,6 +936,22 @@ static int dispatch_transient_tags(const char *name, sd_json_variant *variant, s
         return json_dispatch_object_tags(name, variant, flags, ret);
 }
 
+static int dispatch_transient_description(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        const char **description = ASSERT_PTR(userdata);
+        const char *d = NULL;
+        int r;
+
+        r = sd_json_dispatch_const_string(name, variant, flags, &d);
+        if (r < 0)
+                return r;
+
+        if (!unit_description_is_valid(d))
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL), "JSON field '%s' is not a valid unit description.", strna(name));
+
+        *description = d;
+        return 0;
+}
+
 static int dispatch_transient_cgroup(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
         return transient_cgroup_context_dispatch(variant, &p->cgroup, &p->bad_field);
@@ -1001,7 +1030,7 @@ static int dispatch_transient_context_postauth(const char *name, sd_json_variant
         static const sd_json_dispatch_field base_context_dispatch[] = {
                 /* ID is already validated and stored before authorization via dispatch_transient_context_preauth(). */
                 { "ID",          SD_JSON_VARIANT_STRING, NULL,                            0,                                                       0                 },
-                { "Description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string,   offsetof(StartTransientContextParameters, description),  SD_JSON_NULLABLE  },
+                { "Description", SD_JSON_VARIANT_STRING, dispatch_transient_description,  offsetof(StartTransientContextParameters, description),  SD_JSON_NULLABLE  },
                 { "Tags",        SD_JSON_VARIANT_ARRAY,  dispatch_transient_tags,         offsetof(StartTransientContextParameters, tags),         SD_JSON_NULLABLE  },
                 { "CollectMode", SD_JSON_VARIANT_STRING, dispatch_collect_mode,           offsetof(StartTransientContextParameters, collect_mode), SD_JSON_NULLABLE  },
                 { "Exec",        SD_JSON_VARIANT_OBJECT, dispatch_transient_exec_context, 0,                                                       SD_JSON_NULLABLE  },
@@ -1260,6 +1289,8 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
                 .notify_job_changes = -1,
                 .notify_unit_changes = -1,
         };
+        _cleanup_(mac_selinux_access_check_context_done) MacSelinuxAccessCheckContext selinux_context = {};
+        bool selinux_context_initialized;
         _cleanup_(sd_bus_error_free) sd_bus_error bus_error = SD_BUS_ERROR_NULL;
         Manager *manager = ASSERT_PTR(userdata);
         int r;
@@ -1306,6 +1337,14 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
                         return r;
         }
 
+        r = mac_selinux_access_check_varlink_context_init(link, &selinux_context);
+        selinux_context_initialized = r >= 0;
+        if (r < 0) {
+                r = log_selinux_enforcing_errno(r, "Failed to initialize SELinux context: %m");
+                if (r < 0)
+                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+        }
+
         Unit *first = NULL;
         STRV_FOREACH(name, p.names) {
                 Unit *u;
@@ -1314,9 +1353,11 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
                 if (r < 0)
                         return r;
 
-                r = mac_selinux_unit_access_check_varlink(u, link, job_type_to_access_method(p.job_type));
-                if (r < 0)
-                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+                if (selinux_context_initialized) {
+                        r = mac_selinux_unit_access_check_varlink_full(&selinux_context, u, job_type_to_access_method(p.job_type));
+                        if (r < 0)
+                                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+                }
 
                 /* Reject an occupied unit subscription before enqueuing jobs. */
                 if (p.notify_unit_changes > 0 && u->varlink_unit_change)

@@ -443,8 +443,7 @@ char* xescape_full(const char *s, const char *bad, size_t console_width, XEscape
                 off = len_body - c;
         assert(off <= (size_t) (t - ans));
 
-        memcpy(ans + off, "...", c);
-        ans[off + c] = '\0';
+        memcpy_suffix0(ans + off, "...", c);
         return ans;
 }
 
@@ -454,7 +453,7 @@ char* escape_non_printable_full(const char *str, size_t console_width, XEscapeFl
         else
                 return utf8_escape_non_printable_full(str,
                                                       console_width,
-                                                      FLAGS_SET(flags, XESCAPE_FORCE_ELLIPSIS));
+                                                      FLAGS_SET(flags, XESCAPE_FORCE_ELLIPSIS) ? UTF8_ESCAPE_FORCE_ELLIPSIS : 0);
 }
 
 char* octescape_full(const char *s, size_t len, const char *bad) {

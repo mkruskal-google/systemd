@@ -56,7 +56,7 @@ char* strextendn(char **x, const char *s, size_t l) {
                 if (!m)
                         return NULL;
 
-                *mempcpy_typesafe(m + q, s, l) = 0;
+                memcpy_suffix0(m + q, s, l);
 
                 *x = m;
         }
@@ -353,8 +353,7 @@ static char *ascii_ellipsize_mem(const char *s, size_t old_length, size_t new_le
 
         write_ellipsis(mempcpy(t, s, x), /* unicode= */ false);
         suffix_len = new_length - x - need_space;
-        memcpy(t + x + 3, s + old_length - suffix_len, suffix_len);
-        *(t + x + 3 + suffix_len) = '\0';
+        memcpy_suffix0(t + x + 3, s + old_length - suffix_len, suffix_len);
 
         return t;
 }
@@ -529,8 +528,7 @@ char* ellipsize_mem(const char *s, size_t old_length, size_t new_length, unsigne
                                 p = utf8_next_char(p);
                 }
 
-        memcpy_safe(dst, j, len2);
-        dst[len2] = '\0';
+        memcpy_suffix0(dst, j, len2);
 
         return e;
 }
@@ -1165,7 +1163,9 @@ bool string_is_safe(const char *p, StringSafeFlags flags) {
          *   • UTF-8 valid (well, technically we skip this test if STRING_ASCII is set, since that is a tighter test)
          */
 
-        if (FLAGS_SET(flags, STRING_ALLOW_EMPTY) ? !p : isempty(p))
+        if (!p)
+                return FLAGS_SET(flags, STRING_ALLOW_NULL);
+        if (!FLAGS_SET(flags, STRING_ALLOW_EMPTY) && isempty(p))
                 return false;
 
         if (!FLAGS_SET(flags, STRING_ASCII) && !utf8_is_valid(p))

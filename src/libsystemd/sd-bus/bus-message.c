@@ -1976,8 +1976,7 @@ _public_ int sd_bus_message_appendv(
 
                         {
                                 char s[k + 1];
-                                memcpy(s, t + 1, k);
-                                s[k] = 0;
+                                memcpy_suffix0(s, t + 1, k);
 
                                 r = sd_bus_message_open_container(m, SD_BUS_TYPE_ARRAY, s);
                                 if (r < 0)
@@ -2035,8 +2034,7 @@ _public_ int sd_bus_message_appendv(
                         {
                                 char s[k - 1];
 
-                                memcpy(s, t + 1, k - 2);
-                                s[k - 2] = 0;
+                                memcpy_suffix0(s, t + 1, k - 2);
 
                                 r = sd_bus_message_open_container(m, *t == SD_BUS_TYPE_STRUCT_BEGIN ? SD_BUS_TYPE_STRUCT : SD_BUS_TYPE_DICT_ENTRY, s);
                                 if (r < 0)
@@ -3419,8 +3417,7 @@ _public_ int sd_bus_message_readv(
 
                         {
                                 char s[k + 1];
-                                memcpy(s, t + 1, k);
-                                s[k] = 0;
+                                memcpy_suffix0(s, t + 1, k);
 
                                 r = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, s);
                                 if (r < 0)
@@ -3489,8 +3486,7 @@ _public_ int sd_bus_message_readv(
 
                         {
                                 char s[k - 1];
-                                memcpy(s, t + 1, k - 2);
-                                s[k - 2] = 0;
+                                memcpy_suffix0(s, t + 1, k - 2);
 
                                 r = sd_bus_message_enter_container(m, *t == SD_BUS_TYPE_STRUCT_BEGIN ? SD_BUS_TYPE_STRUCT : SD_BUS_TYPE_DICT_ENTRY, s);
                                 if (r < 0)
@@ -3601,8 +3597,7 @@ _public_ int sd_bus_message_skip(sd_bus_message *m, const char *types) {
 
                 {
                         char s[k+1];
-                        memcpy(s, types+1, k);
-                        s[k] = 0;
+                        memcpy_suffix0(s, types+1, k);
 
                         r = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, s);
                         if (r <= 0)
@@ -3671,8 +3666,7 @@ _public_ int sd_bus_message_skip(sd_bus_message *m, const char *types) {
 
                 {
                         char s[k-1];
-                        memcpy(s, types+1, k-2);
-                        s[k-2] = 0;
+                        memcpy_suffix0(s, types+1, k-2);
 
                         r = sd_bus_message_enter_container(m, *types == SD_BUS_TYPE_STRUCT_BEGIN ? SD_BUS_TYPE_STRUCT : SD_BUS_TYPE_DICT_ENTRY, s);
                         if (r <= 0)
@@ -3900,11 +3894,9 @@ static int message_peek_field_signature(
 static int message_skip_fields(
                 sd_bus_message *m,
                 size_t *ri,
-                uint32_t array_size,
                 const char **signature,
                 unsigned depth) {
 
-        size_t original_index;
         int r;
 
         assert(m);
@@ -3914,15 +3906,9 @@ static int message_skip_fields(
         if (depth >= BUS_CONTAINER_DEPTH)
                 return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Maximum container nesting depth reached, refusing.");
 
-        original_index = *ri;
-
         for (;;) {
                 char t;
                 size_t l;
-
-                if (array_size != UINT32_MAX &&
-                    array_size <= *ri - original_index)
-                        return 0;
 
                 t = **signature;
                 if (!t)
@@ -3972,32 +3958,34 @@ static int message_skip_fields(
                                 return r;
 
                         assert(l >= 1);
-                        {
-                                char sig[l + 1], *s = sig;
-                                uint32_t nas;
-                                int alignment;
+                        char et = (*signature)[1];
 
-                                strncpy(sig, *signature + 1, l);
-                                sig[l] = '\0';
+                        int alignment = bus_type_get_alignment(et);
+                        if (alignment < 0)
+                                return alignment;
 
-                                alignment = bus_type_get_alignment(sig[0]);
-                                if (alignment < 0)
-                                        return alignment;
+                        uint32_t nas;
+                        r = message_peek_field_uint32(m, ri, /* item_size= */ 0, &nas);
+                        if (r < 0)
+                                return r;
+                        if (nas > BUS_ARRAY_MAX_SIZE)
+                                return -EBADMSG;
 
-                                r = message_peek_field_uint32(m, ri, /* item_size= */ 0, &nas);
-                                if (r < 0)
-                                        return r;
-                                if (nas > BUS_ARRAY_MAX_SIZE)
-                                        return -EBADMSG;
+                        r = message_peek_fields(m, ri, alignment, /* nbytes= */ 0, /* ret= */ NULL);
+                        if (r < 0)
+                                return r;
 
-                                r = message_peek_fields(m, ri, alignment, /* nbytes= */ 0, /* ret= */ NULL);
-                                if (r < 0)
-                                        return r;
+                        /* For elements of fixed size, the array must consist of whole elements */
+                        r = bus_type_get_size(et);
+                        if (r > 0 && nas % r != 0)
+                                return -EBADMSG;
 
-                                r = message_skip_fields(m, ri, nas, (const char**) &s, depth + 1);
-                                if (r < 0)
-                                        return r;
-                        }
+                        /* Skip the array data in one go, without looking at the elements. Walking
+                         * them one by one would let a peer make us spend a lot of CPU time on a
+                         * large array with a deeply nested element signature. */
+                        r = message_peek_fields(m, ri, 1, nas, /* ret= */ NULL);
+                        if (r < 0)
+                                return r;
 
                         (*signature) += 1 + l;
 
@@ -4008,31 +3996,26 @@ static int message_skip_fields(
                         if (r < 0)
                                 return r;
 
-                        r = message_skip_fields(m, ri, UINT32_MAX, &s, depth + 1);
+                        r = message_skip_fields(m, ri, &s, depth + 1);
                         if (r < 0)
                                 return r;
 
                         (*signature)++;
 
-                } else if (IN_SET(t, SD_BUS_TYPE_STRUCT, SD_BUS_TYPE_DICT_ENTRY)) {
+                } else if (t == SD_BUS_TYPE_STRUCT_BEGIN) {
 
-                        r = signature_element_length(*signature, &l);
+                        /* The signature was validated before we got here, hence the brackets are
+                         * balanced and we can process the members inline: skip the padding to the
+                         * struct alignment here, and the closing bracket when we get to it. */
+                        r = message_peek_fields(m, ri, 8, /* nbytes= */ 0, /* ret= */ NULL);
                         if (r < 0)
                                 return r;
 
-                        assert(l >= 2);
-                        {
-                                char sig[l + 1], *s = sig;
-                                strncpy(sig, *signature + 1, l);
-                                sig[l] = '\0';
+                        (*signature)++;
 
-                                r = message_skip_fields(m, ri, UINT32_MAX, (const char**) &s, depth + 1);
-                                if (r < 0)
-                                        return r;
-                        }
-
-                        *signature += l;
-                } else
+                } else if (t == SD_BUS_TYPE_STRUCT_END)
+                        (*signature)++;
+                else
                         return -EBADMSG;
         }
 }
@@ -4199,7 +4182,7 @@ static int message_parse_fields(sd_bus_message *m, bool got_ctrunc) {
                         break;
 
                 default:
-                        r = message_skip_fields(m, &ri, UINT32_MAX, &signature, /* depth= */ 0);
+                        r = message_skip_fields(m, &ri, &signature, /* depth= */ 0);
                 }
                 if (r < 0)
                         return r;
